@@ -147,7 +147,7 @@ class BookPageDialog(tk.Toplevel):
         tk.Label(self, text="Document Type:", font=('TkDefaultFont', 10, 'bold')).grid(
             row=3, column=0, sticky='e', padx=10, pady=10)
         self.doc_type_var = tk.StringVar(value="deed")
-        doc_types = ["deed", "deed-of-trust", "unknown", "release", "assignment",
+        doc_types = ["deed", "deed-of-trust", "construction-lien", "unknown", "release", "assignment",
                      "power-of-attorney", "easement", "lease", "other"]
         self.doc_type_combo = ttk.Combobox(self, textvariable=self.doc_type_var,
                                            values=doc_types, width=20)
@@ -241,9 +241,10 @@ def add_to_csv(csv_file: str, book: int, page: int, doc_type: str,
     # Create new row
     new_row = [str(book), str(page), doc_type, gcs_path, str(size_bytes)]
 
-    # Check if entry already exists
+    # Check if entry already exists. Matched by path, because a deed and a lien
+    # can share a book/page
     for i, row in enumerate(rows):
-        if len(row) >= 2 and int(row[0]) == book and int(row[1]) == page:
+        if len(row) >= 4 and row[3] == gcs_path:
             # Update existing entry
             rows[i] = new_row
             logger.info(f"Updated existing entry in CSV: Book {book}, Page {page}")
@@ -254,7 +255,7 @@ def add_to_csv(csv_file: str, book: int, page: int, doc_type: str,
         logger.info(f"Added new entry to CSV: Book {book}, Page {page}")
 
     # Sort by book, then page
-    rows.sort(key=lambda r: (int(r[0]), int(r[1])))
+    rows.sort(key=lambda r: (not r[0].isdigit(), int(r[0]) if r[0].isdigit() else 0, r[0], int(r[1])))
 
     # Write back to CSV
     with open(csv_file, 'w', newline='') as f:
@@ -314,7 +315,7 @@ class ManualUploader:
             suggested_page
         )
 
-        if dialog.result == "cancel":
+        if dialog.result in ("cancel", None):  # None: closed with the X
             return None
         elif dialog.result == "skip":
             return "skip"
@@ -327,10 +328,15 @@ class ManualUploader:
                 doc_type=doc_type
             )
 
-    def upload_document(self, doc_info: DocumentInfo) -> bool:
-        """Upload a single document to GCS and update CSV."""
+    def upload_document(self, doc_info: DocumentInfo) -> str:
+        """
+        Upload a single document to GCS and update CSV.
+
+        Returns:
+            "uploaded", "skipped", or "failed"
+        """
+        file_to_upload = doc_info.local_path
         try:
-            file_to_upload = doc_info.local_path
             original_size = file_to_upload.stat().st_size
 
             # Optimize PDF if enabled
@@ -362,7 +368,7 @@ class ManualUploader:
                 )
                 if not overwrite:
                     logger.info(f"Skipped (already exists): {gcs_path}")
-                    return False
+                    return "skipped"
 
             # Upload to GCS
             metadata = {
@@ -387,17 +393,17 @@ class ManualUploader:
             add_to_csv(csv_file, doc_info.book, doc_info.page, doc_info.doc_type,
                       gcs_path, file_size)
 
-            # Clean up optimized file if we created one
-            if file_to_upload != doc_info.local_path and file_to_upload.exists():
-                file_to_upload.unlink()
-
             logger.info(f"Successfully uploaded: {gcs_path}")
-            return True
+            return "uploaded"
 
         except Exception as e:
             logger.error(f"Failed to upload {doc_info.local_path}: {e}")
             messagebox.showerror("Upload Failed", f"Failed to upload {doc_info.local_path.name}:\n{e}")
-            return False
+            return "failed"
+        finally:
+            # Clean up optimized file if we created one
+            if file_to_upload != doc_info.local_path and file_to_upload.exists():
+                file_to_upload.unlink()
 
     def run(self):
         """Run the uploader."""
@@ -428,8 +434,11 @@ class ManualUploader:
                 continue
 
             # Upload
-            if self.upload_document(doc_info):
+            outcome = self.upload_document(doc_info)
+            if outcome == "uploaded":
                 uploaded += 1
+            elif outcome == "skipped":
+                skipped += 1
             else:
                 failed += 1
 

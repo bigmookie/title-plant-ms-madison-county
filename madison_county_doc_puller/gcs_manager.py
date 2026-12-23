@@ -8,10 +8,14 @@ from typing import Optional, Tuple, List, Dict
 from datetime import datetime
 
 from google.cloud import storage
-from google.cloud.exceptions import NotFound, Conflict
+from google.cloud.exceptions import NotFound
 from google.api_core import retry
 
 logger = logging.getLogger(__name__)
+
+class DifferentInstrumentError(Exception):
+    """The path already holds a different recorded instrument."""
+
 
 class GCSManager:
     """Manage Google Cloud Storage operations."""
@@ -32,30 +36,14 @@ class GCSManager:
         
         # Initialize client and bucket
         self.client = storage.Client()
-        self.bucket = self._get_or_create_bucket()
+        self.bucket = self._get_bucket()
     
-    def _get_or_create_bucket(self) -> storage.Bucket:
-        """Get existing bucket or create if doesn't exist."""
+    def _get_bucket(self) -> storage.Bucket:
+        """Get the bucket. A missing one is an error: a typo must not create a new bucket."""
         try:
-            bucket = self.client.get_bucket(self.bucket_name)
-            logger.info(f"Using existing bucket: {self.bucket_name}")
-            return bucket
+            return self.client.get_bucket(self.bucket_name)
         except NotFound:
-            logger.info(f"Creating new bucket: {self.bucket_name}")
-            bucket = self.client.create_bucket(self.bucket_name, location="US")
-            
-            # Set lifecycle rules for cost optimization
-            bucket.add_lifecycle_rule(
-                action={'type': 'SetStorageClass', 'storageClass': 'NEARLINE'},
-                conditions={'age': 30}  # Move to Nearline after 30 days
-            )
-            bucket.add_lifecycle_rule(
-                action={'type': 'SetStorageClass', 'storageClass': 'COLDLINE'},
-                conditions={'age': 90}  # Move to Coldline after 90 days
-            )
-            bucket.patch()
-            
-            return bucket
+            raise ValueError(f"GCS bucket not found: {self.bucket_name} (check GCS_BUCKET_NAME)") from None
     
     @retry.Retry(deadline=60.0)  # Retry for up to 60 seconds
     def upload_file(
@@ -94,15 +82,19 @@ class GCSManager:
             if existing_checksum == checksum:
                 logger.info(f"File already exists with same checksum: {gcs_path}")
                 return (f"gs://{self.bucket_name}/{gcs_path}", checksum)
+            existing = (blob.metadata or {}).get('instrument_number', '0')
+            new = (metadata or {}).get('instrument_number', '0')
+            if '0' not in (existing, new) and existing != new:
+                raise DifferentInstrumentError(f"{gcs_path} holds instrument {existing}, not {new}")
+            logger.warning(f"Replacing a different file at {gcs_path}")
         
         # Prepare metadata
-        if metadata is None:
-            metadata = {}
-        metadata.update({
+        metadata = {
+            'original_filename': local_path.name,
+            **(metadata or {}),
             'checksum': checksum,
-            'upload_time': datetime.now().isoformat(),
-            'original_filename': local_path.name
-        })
+            'upload_time': datetime.now().isoformat()
+        }
         
         # Upload file
         blob = self.bucket.blob(gcs_path)
@@ -111,10 +103,12 @@ class GCSManager:
         logger.info(f"Uploading {local_path.name} to {gcs_path}")
         
         with open(local_path, 'rb') as f:
-            blob.upload_from_file(f, content_type=content_type)
+            # GCS rejects the upload if the content doesn't match the MD5
+            blob.upload_from_file(f, content_type=content_type, checksum='md5')
         
         # Verify upload
-        if not blob.exists():
+        blob.reload()
+        if blob.size != local_path.stat().st_size:
             raise Exception(f"Upload verification failed for {gcs_path}")
         
         gcs_url = f"gs://{self.bucket_name}/{gcs_path}"
@@ -236,30 +230,6 @@ class GCSManager:
                 sha256_hash.update(chunk)
         
         return sha256_hash.hexdigest()
-    
-    def create_folder_structure(self):
-        """Create the expected folder structure in GCS."""
-        # In GCS, folders are virtual and created automatically when files are uploaded
-        # But we can create placeholder files to establish the structure
-        structure = [
-            'documents/optimized-pdfs/deeds/',
-            'documents/optimized-pdfs/deeds-of-trust/',
-            'documents/optimized-pdfs/wills/',
-            'documents/optimized-pdfs/chancery/',
-            'documents/extracted-text/deeds/',
-            'documents/extracted-text/deeds-of-trust/',
-            'documents/extracted-text/wills/',
-            'documents/extracted-text/chancery/',
-            'indexes/master-index/',
-            'indexes/search-indexes/'
-        ]
-        
-        for path in structure:
-            # Create a placeholder file to establish the folder
-            blob = self.bucket.blob(f"{path}.placeholder")
-            if not blob.exists():
-                blob.upload_from_string('', content_type='text/plain')
-                logger.debug(f"Created folder structure: {path}")
     
     def get_storage_statistics(self) -> Dict:
         """Get storage statistics for the bucket."""

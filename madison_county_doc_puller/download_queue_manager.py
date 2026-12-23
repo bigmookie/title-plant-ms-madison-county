@@ -111,7 +111,7 @@ STAGE_CONFIGS = {
         'limit': None,  # No limit - process all
         'filters': {
             'priority': [3],
-            'book_ranges': [(238, 3971)],
+            'book_ranges': [(238, 3972)],
         }
     },
     'stage-4-retry': {
@@ -120,7 +120,7 @@ STAGE_CONFIGS = {
         'limit': None,
         'filters': {
             'status': 'failed',
-            'max_attempts': 5,
+            'max_attempts': 10,  # Downloads are marked failed after 5 attempts
         }
     },
     'stage-mid-filtered': {
@@ -150,6 +150,12 @@ STAGE_CONFIGS = {
     }
 }
 
+DEFAULT_MAX_ATTEMPTS = 5
+
+# Sort key for the queue. The id makes it unique, so paging never skips or
+# repeats a document.
+QUEUE_ORDER = "COALESCE(download_priority, 99), book, page, id"
+
 # ============================================================================
 # Download Queue Manager
 # ============================================================================
@@ -178,7 +184,9 @@ class DownloadQueueManager:
             raise ValueError(f"Unknown stage: {stage}. Valid stages: {list(STAGE_CONFIGS.keys())}")
 
         self.config = STAGE_CONFIGS[stage]
-        self.last_fetched_id = None
+        self.max_attempts = self.config['filters'].get('max_attempts', DEFAULT_MAX_ATTEMPTS)
+        self.cursor_position = None  # Sort key of the last document handed out
+        self.fetched_count = 0
 
         logger.info(f"Initialized queue manager for {self.config['name']}")
 
@@ -187,7 +195,7 @@ class DownloadQueueManager:
         Build WHERE clause based on stage configuration filters.
 
         Args:
-            include_status: Whether to include download_status = 'pending' in clause
+            include_status: Whether to select only documents this stage should download
 
         Returns:
             Tuple of (where_clause, params)
@@ -196,7 +204,11 @@ class DownloadQueueManager:
         params = []
 
         if include_status:
-            where_clauses.append("download_status = 'pending'")
+            where_clauses.append("download_status = %s")
+            params.append(self.config['filters'].get('status', 'pending'))
+            where_clauses.append("download_attempts < %s")
+            params.append(self.max_attempts)
+            where_clauses.append("book IS NOT NULL AND page IS NOT NULL")
 
         # Priority filter
         if self.config['filters'].get('priority'):
@@ -239,24 +251,16 @@ class DownloadQueueManager:
         where_clause, params = self._build_filter_where_clause(include_status=True)
         where_clauses = [where_clause]
 
-        # Resume from last checkpoint
-        if self.last_fetched_id:
-            where_clauses.append("id > %s")
-            params.append(self.last_fetched_id)
+        # Continue after the last document handed out
+        if self.cursor_position:
+            where_clauses.append(f"({QUEUE_ORDER}) > (%s, %s, %s, %s)")
+            params.extend(self.cursor_position)
 
         # Stage limit
         if self.config['limit']:
-            # Check how many already processed in this stage
-            cursor.execute("""
-                SELECT COUNT(*) as count
-                FROM index_documents
-                WHERE download_status IN ('completed', 'in_progress')
-                  AND updated_at > (CURRENT_TIMESTAMP - INTERVAL '7 days')
-            """)
-            processed = cursor.fetchone()['count']
-
-            if processed >= self.config['limit']:
-                logger.info(f"Stage limit reached: {processed}/{self.config['limit']}")
+            limit = min(limit, self.config['limit'] - self.fetched_count)
+            if limit <= 0:
+                logger.info(f"Stage limit reached: {self.fetched_count}/{self.config['limit']}")
                 cursor.close()
                 return []
 
@@ -264,14 +268,14 @@ class DownloadQueueManager:
         where_clause = " AND ".join(where_clauses)
         query = f"""
             SELECT
-                id, source, book, page,
+                id, source, book_volume, book, page,
                 instrument_number,
                 instrument_type_parsed, document_type,
                 download_priority, download_attempts,
                 file_date, grantor_party, grantee_party
             FROM index_documents
             WHERE {where_clause}
-            ORDER BY download_priority, book, page
+            ORDER BY {QUEUE_ORDER}
             LIMIT %s
         """
         params.append(limit)
@@ -280,8 +284,11 @@ class DownloadQueueManager:
         results = cursor.fetchall()
 
         if results:
-            self.last_fetched_id = results[-1]['id']
-            logger.info(f"Fetched {len(results)} documents (last ID: {self.last_fetched_id})")
+            last = results[-1]
+            priority = 99 if last['download_priority'] is None else last['download_priority']
+            self.cursor_position = [priority, last['book'], last['page'], last['id']]
+            self.fetched_count += len(results)
+            logger.info(f"Fetched {len(results)} documents (last: Book {last['book']}, Page {last['page']})")
         else:
             logger.info("No more documents in queue")
 
@@ -377,26 +384,20 @@ class DownloadQueueManager:
         """
         cursor = self.conn.cursor()
 
-        # Determine if should retry based on attempt count
-        cursor.execute("SELECT download_attempts FROM index_documents WHERE id = %s", (doc_id,))
-        row = cursor.fetchone()
-
-        if not row:
-            cursor.close()
-            return False
-
-        attempts = row[0]
-        max_attempts = 5
-
-        # Set status based on retry logic
-        if retry and attempts < max_attempts:
-            status = 'pending'  # Will retry
-            logger.info(f"Doc {doc_id} failed (attempt {attempts}/{max_attempts}), will retry")
-        else:
-            status = 'failed'  # Permanent failure
-            logger.warning(f"Doc {doc_id} permanently failed after {attempts} attempts")
-
         try:
+            cursor.execute("SELECT download_attempts FROM index_documents WHERE id = %s", (doc_id,))
+            row = cursor.fetchone()
+            if not row:
+                return False
+
+            attempts = row[0]
+            if retry and attempts < DEFAULT_MAX_ATTEMPTS:
+                status = 'pending'  # Will retry
+                logger.info(f"Doc {doc_id} failed (attempt {attempts}/{DEFAULT_MAX_ATTEMPTS}), will retry")
+            else:
+                status = 'failed'  # Only the retry stage picks it up again
+                logger.warning(f"Doc {doc_id} marked failed after {attempts} attempts")
+
             cursor.execute("""
                 UPDATE index_documents
                 SET download_status = %s,
@@ -483,6 +484,9 @@ class DownloadQueueManager:
         """
         cursor.execute(query, pending_params)
         stats['pending_by_priority'] = {row['download_priority']: row['count'] for row in cursor.fetchall()}
+        stats['ready'] = sum(stats['pending_by_priority'].values())
+        if self.config['limit']:
+            stats['ready'] = min(stats['ready'], self.config['limit'])
 
         # By portal for pending (filtered by stage)
         query = f"""
@@ -557,11 +561,12 @@ class DownloadQueueManager:
         checkpoint = {
             'stage': self.stage,
             'timestamp': datetime.now().isoformat(),
-            'last_fetched_id': self.last_fetched_id,
+            'cursor_position': self.cursor_position,
+            'fetched_count': self.fetched_count,
             'statistics': self.get_queue_statistics()
         }
 
-        logger.info(f"Checkpoint saved: ID={self.last_fetched_id}")
+        logger.info(f"Checkpoint saved: position={self.cursor_position}")
         return checkpoint
 
     def load_checkpoint(self, checkpoint: Dict):
@@ -574,8 +579,11 @@ class DownloadQueueManager:
         if checkpoint['stage'] != self.stage:
             logger.warning(f"Checkpoint stage mismatch: {checkpoint['stage']} != {self.stage}")
 
-        self.last_fetched_id = checkpoint.get('last_fetched_id')
-        logger.info(f"Resumed from checkpoint: ID={self.last_fetched_id}")
+        # Checkpoints from before 2026-12 only hold an id, which was not a valid
+        # position. Starting over is safe: finished documents aren't pending.
+        self.cursor_position = checkpoint.get('cursor_position')
+        self.fetched_count = checkpoint.get('fetched_count', 0)
+        logger.info(f"Resumed from checkpoint: position={self.cursor_position}")
 
     def reset_in_progress_records(self) -> int:
         """

@@ -21,6 +21,7 @@ Usage:
 
 import os
 import re
+import sys
 import time
 import logging
 from pathlib import Path
@@ -29,6 +30,10 @@ from dataclasses import dataclass
 
 import requests
 from bs4 import BeautifulSoup
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import madison_doc_puller as puller  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +155,8 @@ class MadisonCountyDownloader:
             local_path = None
             if metadata.image_id:
                 local_path = self._download_pdf(metadata)
+                if local_path is None:
+                    raise ValueError(f"Image {metadata.image_id} is not a PDF")
             else:
                 return DownloadResult(
                     success=False,
@@ -222,7 +229,8 @@ class MadisonCountyDownloader:
         self,
         book: int,
         page: int,
-        doc_type: str = ""
+        doc_type: str = "",
+        series: str = puller.DEED
     ) -> DownloadResult:
         """
         Download document by book and page (legacy method).
@@ -232,11 +240,17 @@ class MadisonCountyDownloader:
             book: Book number
             page: Page number
             doc_type: Document type code (optional)
+            series: Book series the page is in. Deed, deed of trust, and lien
+                books reuse each other's numbers, so only a record from this
+                series is accepted.
 
         Returns:
             DownloadResult with download status
         """
         logger.info(f"Downloading book {book}, page {page}")
+
+        if series not in (puller.DEED, puller.DEED_OF_TRUST, puller.CONSTRUCTION_LIEN):
+            return self._book_page_failure(book, page, f"Can't look up {series} books by book and page")
 
         params = {
             "grantor": "",
@@ -263,6 +277,11 @@ class MadisonCountyDownloader:
             content_type = response.headers.get('Content-Type', '').lower()
 
             if 'pdf' in content_type or response.content.startswith(b'%PDF-'):
+                # A bare PDF doesn't say which series it is from
+                if series != puller.DEED or puller.is_misfiled_lien(book, page):
+                    return self._book_page_failure(
+                        book, page, f"Got a PDF without record details; can't confirm it is a {series}")
+
                 # Direct PDF download
                 filename = f"{book:04d}-{page:04d}.pdf"
                 file_path = self.download_dir / filename
@@ -283,50 +302,60 @@ class MadisonCountyDownloader:
                     metadata=None
                 )
             else:
-                # HTML response - need to parse and extract PDF link
-                metadata = self._parse_html_response(response.text)
+                # HTML response - pick the record from the requested series
+                records = puller.MadisonCountyDownloader._parse_html_results(response.text)
+                record = puller.select_result(records, book, page, series)
+                if not record or record.page != page:
+                    return self._book_page_failure(
+                        book, page, f"No {series} at this book/page ({len(records)} other record(s) returned)")
 
-                if metadata and metadata.image_id:
-                    local_path = self._download_pdf(metadata)
-                    return DownloadResult(
-                        success=True,
-                        instrument_number=metadata.instrument_number,
-                        expected_book=book,
-                        expected_page=page,
-                        actual_book=metadata.book,
-                        actual_page=metadata.page,
-                        book_page_mismatch=(metadata.book != book or metadata.page != page),
-                        local_path=str(local_path),
-                        error=None,
-                        metadata=metadata
-                    )
-                else:
-                    return DownloadResult(
-                        success=False,
-                        instrument_number=None,
-                        expected_book=book,
-                        expected_page=page,
-                        actual_book=None,
-                        actual_page=None,
-                        book_page_mismatch=False,
-                        local_path=None,
-                        error="No PDF found in HTML response",
-                        metadata=metadata
-                    )
+                metadata = DocumentMetadata(
+                    instrument_number=record.instrument_number or 0,
+                    book=record.book,
+                    page=record.page,
+                    grantor=record.grantor,
+                    grantee=record.grantee,
+                    doc_type=record.doc_type,
+                    doc_nature=record.doc_nature,
+                    date_recorded=record.date_recorded,
+                    image_id=record.image_id
+                )
+                local_path = self._download_pdf(metadata)
+                if local_path is None:
+                    return self._book_page_failure(book, page, "Record found but it has no PDF", metadata)
+
+                return DownloadResult(
+                    success=True,
+                    instrument_number=record.instrument_number,
+                    expected_book=book,
+                    expected_page=page,
+                    actual_book=record.book,
+                    actual_page=record.page,
+                    book_page_mismatch=False,
+                    local_path=str(local_path),
+                    error=None,
+                    metadata=metadata
+                )
 
         except Exception as e:
-            return DownloadResult(
-                success=False,
-                instrument_number=None,
-                expected_book=book,
-                expected_page=page,
-                actual_book=None,
-                actual_page=None,
-                book_page_mismatch=False,
-                local_path=None,
-                error=str(e),
-                metadata=None
-            )
+            return self._book_page_failure(book, page, str(e))
+
+    @staticmethod
+    def _book_page_failure(book: int, page: int, error: str,
+                           metadata: Optional[DocumentMetadata] = None) -> DownloadResult:
+        """Failed result for a book/page lookup."""
+        return DownloadResult(
+            success=False,
+            instrument_number=None,
+            expected_book=book,
+            expected_page=page,
+            actual_book=None,
+            actual_page=None,
+            book_page_mismatch=False,
+            local_path=None,
+            error=error,
+            metadata=metadata
+        )
 
     def _fetch_document_metadata(self, instrument_number: int) -> Optional[DocumentMetadata]:
         """

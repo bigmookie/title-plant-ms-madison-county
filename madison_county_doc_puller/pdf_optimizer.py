@@ -1,5 +1,6 @@
 """PDF optimization using Ghostscript."""
 
+import os
 import subprocess
 import logging
 from pathlib import Path
@@ -143,9 +144,13 @@ class PDFOptimizer:
                 temp_output
             )
 
+            # Already-compressed scans can come out larger; keep the original then
+            if optimized_size >= original_size:
+                temp_output.unlink()
+                return (original_size, original_size)
+
             # Replace original with optimized
-            file_path.unlink()
-            temp_output.rename(file_path)
+            os.replace(temp_output, file_path)
 
             return (original_size, optimized_size)
 

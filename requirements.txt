@@ -16,6 +16,11 @@ PyMuPDF==1.23.8
 google-cloud-storage==2.10.0
 google-cloud-documentai==2.20.0
 
+# OCR correction (install only the service you use)
+anthropic>=2.25,<3
+# openai
+# google-genai
+
 # Database
 psycopg2-binary==2.9.9
 

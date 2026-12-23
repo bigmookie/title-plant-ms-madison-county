@@ -35,6 +35,12 @@ from queue import Queue
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import psycopg2
+from dotenv import load_dotenv
+
+# Load settings before they are read below. Variables already set win.
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_DIR / 'index_database' / '.db_credentials')
+load_dotenv(PROJECT_DIR / '.env')
 from psycopg2.pool import ThreadedConnectionPool
 
 # Import existing components
@@ -45,6 +51,7 @@ from madison_county_doc_puller.download_queue_manager import (
     STAGE_CONFIGS
 )
 from madison_county_doc_puller.pdf_optimizer import PDFOptimizer
+from madison_county_doc_puller.document_storage import record_series, storage_path, store_document
 from madison_county_doc_puller.gcs_manager import GCSManager
 
 # ============================================================================
@@ -124,7 +131,8 @@ class ThreadSafeStatistics:
     """Thread-safe download statistics tracker."""
 
     def __init__(self):
-        self.lock = threading.Lock()
+        # Reentrant, because to_dict() calls the other locking methods
+        self.lock = threading.RLock()
         self.start_time = datetime.now()
         self.total_attempted = 0
         self.total_completed = 0
@@ -306,6 +314,12 @@ class DownloadWorker:
         page = doc['page']
         instrument_number = doc.get('instrument_number')
 
+        if self.dry_run:
+            # Must not touch the database, or real records would look downloaded
+            logger.info(f"[Worker {self.worker_id}] [DRY RUN] Would download: Instrument {instrument_number}, "
+                        f"Book {book}, Page {page} to {storage_path(doc)}")
+            return (True, None, {'dry_run': True, 'portal': portal})
+
         try:
             # Get database connection
             conn = self.get_connection()
@@ -317,50 +331,40 @@ class DownloadWorker:
             # Rate limit before download
             self.rate_limiter.wait()
 
-            if self.dry_run:
-                logger.info(f"[Worker {self.worker_id}] [DRY RUN] Would download: Instrument {instrument_number}, Book {book}, Page {page}")
-                time.sleep(0.1)
-                validation_data = {
-                    'actual_book': book,
-                    'actual_page': page,
-                    'book_page_mismatch': False
-                }
-                gcs_url = f"gs://fake/{book}-{page}.pdf"
-                original_size = 30000
-                optimized_size = 15000
+            # Download with validation
+            if instrument_number:
+                result = self.downloader.download_by_instrument(
+                    instrument_number=instrument_number,
+                    expected_book=book,
+                    expected_page=page
+                )
             else:
-                # Download with validation
-                if instrument_number:
-                    result = self.downloader.download_by_instrument(
-                        instrument_number=instrument_number,
-                        expected_book=book,
-                        expected_page=page
-                    )
-                else:
-                    logger.warning(f"No instrument number for Book {book}, Page {page}, using book/page method")
-                    result = self.downloader.download_by_book_page(book=book, page=page)
+                logger.warning(f"No instrument number for Book {book}, Page {page}, using book/page method")
+                result = self.downloader.download_by_book_page(
+                    book=book, page=page, series=record_series(doc))
 
-                if not result.success:
-                    raise Exception(result.error or "Download failed")
+            if not result.success:
+                raise Exception(result.error or "Download failed")
 
-                # Extract validation data
-                validation_data = {
-                    'actual_book': result.actual_book,
-                    'actual_page': result.actual_page,
-                    'book_page_mismatch': result.book_page_mismatch
-                }
+            # Extract validation data
+            validation_data = {
+                'actual_book': result.actual_book,
+                'actual_page': result.actual_page,
+                'book_page_mismatch': result.book_page_mismatch
+            }
 
-                if result.book_page_mismatch:
-                    logger.warning(f"[Worker {self.worker_id}] Book/page mismatch! "
-                                 f"Expected: {result.expected_book}/{result.expected_page}, "
-                                 f"Actual: {result.actual_book}/{result.actual_page}")
+            if result.book_page_mismatch:
+                logger.warning(f"[Worker {self.worker_id}] Book/page mismatch! "
+                             f"Expected: {result.expected_book}/{result.expected_page}, "
+                             f"Actual: {result.actual_book}/{result.actual_page}")
 
-                # Optimize and upload to GCS
-                gcs_url, original_size, optimized_size = self._upload_to_gcs(result.local_path, doc)
+            # Optimize and upload to GCS
+            gcs_url, original_size, optimized_size = self._upload_to_gcs(
+                result.local_path, doc, result.actual_book, result.actual_page)
 
-                # Cleanup local file
-                if Path(result.local_path).exists():
-                    Path(result.local_path).unlink()
+            # Cleanup local file
+            if Path(result.local_path).exists():
+                Path(result.local_path).unlink()
 
             # Mark as completed
             queue.mark_completed(
@@ -389,13 +393,16 @@ class DownloadWorker:
 
             return (False, error_msg, {'portal': portal})
 
-    def _upload_to_gcs(self, local_path: str, doc: Dict) -> Tuple[str, int, int]:
+    def _upload_to_gcs(self, local_path: str, doc: Dict, actual_book: Optional[int] = None,
+                       actual_page: Optional[int] = None) -> Tuple[str, int, int]:
         """
         Optimize and upload document to GCS.
 
         Args:
             local_path: Local file path
             doc: Document record
+            actual_book: Book number the county site returned
+            actual_page: Page number the county site returned
 
         Returns:
             Tuple of (gcs_url, original_size, optimized_size)
@@ -412,38 +419,8 @@ class DownloadWorker:
             except Exception as e:
                 logger.warning(f"[Worker {self.worker_id}] PDF optimization failed: {e}")
 
-        # Determine GCS path
-        doc_type = (doc.get('document_type') or 'unknown').lower().replace('_', '-')
-        book = doc['book']
-        page = doc['page']
-        instrument_number = doc.get('instrument_number') or 0
-
-        if book < 238:
-            folder_prefix = 'historical'
-        elif book < 1000:
-            folder_prefix = 'mid-early'
-        else:
-            folder_prefix = 'mid-recent'
-
-        gcs_path = f"documents/{folder_prefix}/{doc_type}/{book:04d}-{page:04d}.pdf"
-
-        # Metadata
-        metadata = {
-            'book': str(book),
-            'page': str(page),
-            'instrument_number': str(instrument_number),
-            'document_type': doc_type,
-            'instrument_type': doc.get('instrument_type_parsed') or '',
-            'original_size': str(original_size),
-            'optimized_size': str(optimized_size)
-        }
-
-        # Upload
-        gcs_url, checksum = self.gcs_manager.upload_file(
-            local_path=local_file,
-            gcs_path=gcs_path,
-            metadata=metadata
-        )
+        gcs_url = store_document(self.gcs_manager, local_file, doc, actual_book, actual_page,
+                                 original_size, optimized_size)
 
         return (gcs_url, original_size, optimized_size)
 
@@ -515,13 +492,13 @@ class ParallelDownloadManager:
         print("="*80 + "\n")
 
         # Reset stale in_progress records
-        reset_count = self.queue.reset_in_progress_records()
+        reset_count = 0 if self.dry_run else self.queue.reset_in_progress_records()
         if reset_count > 0:
             logger.info(f"Reset {reset_count} stale records")
 
         # Get statistics
         queue_stats = self.queue.get_queue_statistics()
-        pending_count = queue_stats['by_status'].get('pending', 0)
+        pending_count = queue_stats['ready']
 
         print(f"Pending documents: {pending_count:,}\n")
 
@@ -550,8 +527,20 @@ class ParallelDownloadManager:
             for i in range(self.num_workers)
         ]
 
+        # A worker's connection, session and temp folder can't be shared, so each
+        # task borrows a free worker and puts it back
+        idle_workers = Queue()
+        for worker in workers:
+            idle_workers.put(worker)
+
+        def process(doc):
+            worker = idle_workers.get()
+            try:
+                return worker.process_document(doc)
+            finally:
+                idle_workers.put(worker)
+
         # Process documents with ThreadPoolExecutor
-        document_count = 0
         with ThreadPoolExecutor(max_workers=self.num_workers) as executor:
             with tqdm(total=pending_count, desc="Downloading") as pbar:
                 while True:
@@ -563,18 +552,15 @@ class ParallelDownloadManager:
                         break
 
                     # Submit batch to workers
-                    futures = {}
-                    for doc in batch:
-                        worker = workers[document_count % self.num_workers]
-                        future = executor.submit(worker.process_document, doc)
-                        futures[future] = doc
+                    futures = [executor.submit(process, doc) for doc in batch]
 
                     # Process completed futures
                     for future in as_completed(futures):
-                        doc = futures[future]
                         success, error, result_data = future.result()
 
-                        if success:
+                        if result_data.get('dry_run'):
+                            self.stats.record_skip("dry run")
+                        elif success:
                             self.stats.record_success(
                                 portal=result_data['portal'],
                                 book_page_mismatch=result_data['validation_data'].get('book_page_mismatch', False),
@@ -584,15 +570,7 @@ class ParallelDownloadManager:
                         else:
                             self.stats.record_failure(error, result_data['portal'])
 
-                        document_count += 1
                         pbar.update(1)
-
-                        # Check stage limit
-                        if STAGE_CONFIGS[self.stage]['limit']:
-                            if document_count >= STAGE_CONFIGS[self.stage]['limit']:
-                                logger.info(f"Stage limit reached: {document_count}")
-                                executor.shutdown(wait=True)
-                                break
 
         # Cleanup workers
         for worker in workers:

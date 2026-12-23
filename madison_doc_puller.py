@@ -83,9 +83,11 @@ except ImportError:
 # Get the directory where this script is located
 SCRIPT_DIR = Path(__file__).parent.resolve()
 
-# Load .env from the script's directory
+# Load .env from the script's directory, else the doc-pullers folder above it
 if load_dotenv:
     env_path = SCRIPT_DIR / '.env'
+    if not env_path.exists():
+        env_path = SCRIPT_DIR.parent / '.env'
     if env_path.exists():
         load_dotenv(env_path)
     else:
@@ -150,6 +152,23 @@ DEFAULT_BUCKET_NAME = "madison-county-title-plant"
 DEED = "deed"
 DEED_OF_TRUST = "deed-of-trust"
 
+# Construction lien and lis pendens books (1980s-2002) are also numbered
+# separately, and reuse the numbers of 1920s-30s deed books. The bulk download
+# saved whichever document the portal listed first; misfiled_liens.txt lists the
+# references where that was a lien (now in the construction-lien folder).
+CONSTRUCTION_LIEN = "construction-lien"
+LAST_LIEN_BOOK = 11
+LIEN_BOOK_MIN_YEAR = 1980
+LIEN_NATURE_PATTERN = re.compile(
+    r"CONSTRUCTION|MATERIALM[AE]N|MECHANIC|LIS PENDENS|TAX LIEN|NOTICE OF LIEN", re.IGNORECASE)
+MISFILED_LIENS_PATH = SCRIPT_DIR / "misfiled_liens.txt"
+
+# Folders holding record series that are numbered separately from the deed books
+NON_DEED_FOLDERS = frozenset({
+    DEED_OF_TRUST, CONSTRUCTION_LIEN, "lis-pendens", "federal-tax-liens", "tax-sale", "tax-sale-2",
+    "plats", "subdivision-plats", "ucc", "condominium-lien",
+})
+
 # Series labels accepted before or after a book/page reference in input files
 # (other labels are normalized with normalize_doc_type)
 DOC_TYPE_ALIASES = {
@@ -158,6 +177,8 @@ DOC_TYPE_ALIASES = {
     "deed book": DEED,
     "dt": DEED_OF_TRUST,
     "dot": DEED_OF_TRUST,
+    "cl": CONSTRUCTION_LIEN,
+    "lien": CONSTRUCTION_LIEN,
 }
 
 # Court records are filed by case number, not book/page, so a line labeled
@@ -281,18 +302,38 @@ def document_filename(book: BookId, page: int) -> str:
     return f"{book_part}-{page:04d}.pdf"
 
 
+def load_misfiled_liens(path: Path = MISFILED_LIENS_PATH) -> frozenset:
+    """Read the "0009-0352" references where the bulk download got a lien, not the deed."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        print(f"Warning: {path} not found; liens from the county site may be accepted as deeds "
+              f"in books 5-{LAST_LIEN_BOOK}")
+        return frozenset()
+    return frozenset(line.strip() for line in lines if line.strip() and not line.startswith("#"))
+
+
+MISFILED_LIENS = load_misfiled_liens()
+
+
+def is_misfiled_lien(book: BookId, page: int) -> bool:
+    """Whether the county site is known to list a lien at this deed book/page."""
+    return document_filename(book, page)[:-len(".pdf")] in MISFILED_LIENS
+
+
 def local_filename(book: BookId, page: int, doc_type: str = DEED) -> str:
     """
-    Local filename for a document. Deeds of trust get a DT- prefix so they
-    never collide with the deed at the same book/page.
+    Local filename for a document. Deeds of trust get a DT- prefix and liens a
+    CL- prefix so they never collide with the deed at the same book/page.
     """
-    prefix = "DT-" if normalize_doc_type(doc_type) == DEED_OF_TRUST else ""
+    prefix = {DEED_OF_TRUST: "DT-", CONSTRUCTION_LIEN: "CL-"}.get(normalize_doc_type(doc_type), "")
     return prefix + document_filename(book, page)
 
 
 def format_reference(book: BookId, page: int, doc_type: str = DEED) -> str:
     """Human-readable reference, e.g. "Book 14, Page 466" or "DT Book 502, Page 308"."""
-    prefix = "DT " if normalize_doc_type(doc_type) == DEED_OF_TRUST else ""
+    prefix = {DEED_OF_TRUST: "DT ", CONSTRUCTION_LIEN: "Construction Lien "}.get(
+        normalize_doc_type(doc_type), "")
     return f"{prefix}Book {book}, Page {page}"
 
 
@@ -322,32 +363,34 @@ def find_gcs_blob(bucket, book: BookId, page: int, doc_type: str):
     Find a document's blob in the bucket.
 
     Deed-book documents are filed under their instrument type (deed, unknown,
-    easement, ...), so every type folder is checked. Deed of trust books are a
-    separate series, so a deed of trust only matches the deed-of-trust folder
-    and a deed never does.
+    easement, ...), so every such folder is checked. The other record series
+    reuse the deed books' numbers, so they only match their own folder and a
+    deed never matches theirs.
 
     Returns:
         The blob, or None if not found
     """
     normalized_type = normalize_doc_type(doc_type)
-    blob = bucket.blob(build_gcs_path(book, page, doc_type))
+    if normalized_type in NON_DEED_FOLDERS:
+        blob = bucket.blob(build_gcs_path(book, page, doc_type))
+        return blob if blob.exists() else None
+
+    filename = document_filename(book, page)
+    prefix = f"documents/{get_folder_prefix(book)}/"
+    preferred = f"{prefix}{normalized_type}/"
+    blob = bucket.blob(f"{preferred}{filename}")
     if blob.exists():
         return blob
 
-    if normalized_type == DEED_OF_TRUST:
-        return None
+    listing = bucket.list_blobs(prefix=prefix, delimiter="/")
+    list(listing)  # Folder prefixes are only populated once the listing is consumed
 
-    prefix = f"documents/{get_folder_prefix(book)}/"
-    filename = document_filename(book, page)
-    folders = bucket.list_blobs(prefix=prefix, delimiter="/")
-    list(folders)  # Folder prefixes are only populated once the listing is consumed
-
-    for folder in sorted(folders.prefixes):
-        if folder[len(prefix):].strip("/") in (normalized_type, DEED_OF_TRUST):
+    for folder in sorted(listing.prefixes):
+        if folder == preferred or folder[len(prefix):].strip("/") in NON_DEED_FOLDERS:
             continue
-        candidate = bucket.blob(f"{folder}{filename}")
-        if candidate.exists():
-            return candidate
+        blob = bucket.blob(f"{folder}{filename}")
+        if blob.exists():
+            return blob
 
     return None
 
@@ -650,9 +693,10 @@ class MadisonCountyDownloader:
             content_type = response.headers.get('Content-Type', '').lower()
 
             if 'pdf' in content_type or response.content.startswith(b'%PDF-'):
-                # A bare PDF carries no Type, so it could be the deed at the
-                # same book/page rather than the requested deed of trust
-                if normalize_doc_type(doc_type) == DEED_OF_TRUST:
+                # A bare PDF carries no Type, so it could be from another series
+                # that has the same book/page
+                if (normalize_doc_type(doc_type) in (DEED_OF_TRUST, CONSTRUCTION_LIEN)
+                        or is_misfiled_lien(book, page)):
                     return DownloadResult(
                         success=False,
                         book=book,
@@ -660,7 +704,8 @@ class MadisonCountyDownloader:
                         actual_book=None,
                         actual_page=None,
                         local_path=None,
-                        error="Lookup returned a PDF without record details, so it can't be confirmed as a deed of trust",
+                        error="Lookup returned a PDF without record details, so it can't be confirmed as a "
+                              f"{series_name(doc_type)}",
                         metadata=None,
                         is_new_download=False,
                         source="web"
@@ -742,8 +787,7 @@ class MadisonCountyDownloader:
                 if metadata:
                     error = "Record found but it has no image to download"
                 elif results:
-                    series = "deed of trust" if normalize_doc_type(doc_type) == DEED_OF_TRUST else "deed"
-                    error = (f"Lookup returned {len(results)} record(s) but none is a {series} "
+                    error = (f"Lookup returned {len(results)} record(s) but none is a {series_name(doc_type)} "
                              f"at Book {book}, Page {page}")
                 elif "No results found" in response.text or "no records" in response.text.lower():
                     error = "No document found at this book/page"
@@ -944,6 +988,29 @@ class MadisonCountyDownloader:
         self.session.close()
 
 
+def series_name(doc_type: str) -> str:
+    """Book series a document type belongs to, for messages."""
+    normalized = normalize_doc_type(doc_type)
+    return normalized.replace("-", " ") if normalized in (DEED_OF_TRUST, CONSTRUCTION_LIEN) else "deed"
+
+
+def is_lien_record(record: DocumentMetadata) -> bool:
+    """
+    Whether a lookup record is from the lien or lis pendens books rather than a
+    deed book. Only books < 238 share numbers with those series.
+    """
+    if isinstance(record.book, str) or record.book >= 238:
+        return False
+    if LIEN_NATURE_PATTERN.search(record.doc_nature):
+        return True
+
+    year = re.search(r"\b(?:19|20)\d{2}\b", record.date_recorded)
+    if year:
+        return record.book <= LAST_LIEN_BOOK and int(year.group()) >= LIEN_BOOK_MIN_YEAR
+    # Nothing identifies the record, so assume it is the lien already seen here
+    return not record.doc_nature and is_misfiled_lien(record.book, record.page)
+
+
 def select_result(
     results: List[DocumentMetadata],
     book: BookId,
@@ -955,16 +1022,19 @@ def select_result(
 
     A book/page search can return records from both deed books and deed of
     trust books (portal Type "T"), so only records from the requested series
-    and book are accepted. An exact page match is preferred.
+    and book are accepted. Construction liens are likewise kept apart from
+    deeds. An exact page match is preferred.
 
     Returns:
         Matching DocumentMetadata, or None
     """
     want_deed_of_trust = normalize_doc_type(doc_type) == DEED_OF_TRUST
+    want_lien = normalize_doc_type(doc_type) == CONSTRUCTION_LIEN
     candidates = [
         r for r in results
         if r.book == book
         and (r.doc_type.upper() == DEED_OF_TRUST_TYPE_CODE) == want_deed_of_trust
+        and (want_deed_of_trust or is_lien_record(r) == want_lien)
     ]
 
     for r in candidates:
@@ -1062,10 +1132,11 @@ def parse_reference_line(line: str) -> Optional[Dict]:
         "500/100", "500-100", "CCC/165"  -> deed book
         "DT 502/308"                     -> deed of trust book (label first)
         "502/308 deed-of-trust"          -> label last
+        "CL 9/352", "9/352 lien"         -> construction lien book
         "501-50 plat"                    -> other document type
 
     Books < 238 and lettered books are deed books unless labeled as a
-    deed of trust. Court records ("Cause 1994-175") are not references.
+    deed of trust or construction lien. Court records ("Cause 1994-175") are not references.
 
     Returns:
         Dictionary with keys: book, page, doc_type; None if no reference found
@@ -1085,7 +1156,7 @@ def parse_reference_line(line: str) -> Optional[Dict]:
     book = parsed["book"]
     doc_type = DOC_TYPE_ALIASES.get(label, normalize_doc_type(label)) if label else DEED
 
-    if doc_type != DEED_OF_TRUST and (isinstance(book, str) or book < 238):
+    if doc_type not in (DEED_OF_TRUST, CONSTRUCTION_LIEN) and (isinstance(book, str) or book < 238):
         doc_type = DEED
 
     return {"book": book, "page": parsed["page"], "doc_type": doc_type}

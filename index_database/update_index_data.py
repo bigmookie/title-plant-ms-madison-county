@@ -39,11 +39,9 @@ from tqdm import tqdm
 
 # Import from existing import script
 from index_database.import_index_data import (
-    DUPROCESS_TYPE_MAPPING,
-    parse_instrument_type,
-    connect_db,
-    load_duprocess_file,
-    DatabaseManager
+    DB_CONFIG,
+    IndexDatabase,
+    load_duprocess_file
 )
 
 # ============================================================================
@@ -275,7 +273,8 @@ Examples:
 
     # Connect to database
     try:
-        db = DatabaseManager()
+        db = IndexDatabase(DB_CONFIG)
+        db.connect()
         logger.info("Connected to database")
     except Exception as e:
         logger.error(f"Database connection failed: {e}")
@@ -301,8 +300,15 @@ Examples:
 
     total_records = 0
 
+    failed_files = []
+
     for file_path in tqdm(files_to_import, desc="Importing files"):
-        records = load_duprocess_file(file_path)
+        try:
+            records = load_duprocess_file(file_path)
+        except IOError as e:
+            logger.error(e)
+            failed_files.append(file_path.name)
+            continue
         if records:
             db.insert_batch(records)
             total_records += len(records)
@@ -312,7 +318,10 @@ Examples:
     after_stats = get_database_stats(db.conn)
 
     # Update tracking file
-    if not args.dry_run:
+    if failed_files:
+        # Leave the time alone so --auto picks the failed files up again
+        logger.error(f"{len(failed_files)} file(s) could NOT be read: {', '.join(failed_files)}")
+    else:
         save_import_time(datetime.now())
 
     # Print results
@@ -325,10 +334,10 @@ Examples:
     print_stats(before_stats, after_stats)
 
     print(f"\nLog file: {LOG_FILE}")
-    print("\nNote: Existing records were updated based on book/page/source conflicts.")
+    print("\nNote: Records already in the database were matched by their DuProcess Gin.")
 
     db.close()
-    return 0
+    return 1 if failed_files else 0
 
 if __name__ == '__main__':
     sys.exit(main())

@@ -117,13 +117,17 @@ CREATE TABLE IF NOT EXISTS index_documents (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 
     -- Constraints
-    CONSTRAINT unique_book_page_source UNIQUE (book, page, source),
     CONSTRAINT book_page_positive CHECK (book > 0 AND page > 0)
 );
 
 -- ============================================================================
 -- Indexes for Performance
 -- ============================================================================
+
+-- What makes a record unique. Book/page is not unique in DuProcess: deed, deed of
+-- trust and lien books reuse each other's numbers.
+CREATE UNIQUE INDEX unique_duprocess_gin ON index_documents(gin) WHERE source = 'DuProcess';
+CREATE UNIQUE INDEX unique_historical_book_page ON index_documents(book, page) WHERE source = 'Historical';
 
 -- Primary lookup indexes
 CREATE INDEX idx_book_page ON index_documents(book, page);

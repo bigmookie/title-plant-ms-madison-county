@@ -139,6 +139,9 @@ def get_current_statistics(conn) -> Dict:
     cursor.close()
     return stats
 
+# In a dry run the updates below are executed but never committed, so the counts and
+# the "after" statistics are real; main() rolls them back.
+
 def mark_invalid_records(conn, dry_run: bool = False) -> int:
     """Mark records with invalid book/page data as skipped."""
     cursor = conn.cursor()
@@ -152,17 +155,10 @@ def mark_invalid_records(conn, dry_run: bool = False) -> int:
           AND (book IS NULL OR page IS NULL OR book <= 0 OR page <= 0)
     """
 
-    if dry_run:
-        # Count only
-        count_query = query.replace("UPDATE index_documents SET", "SELECT COUNT(*) FROM index_documents WHERE").split("WHERE", 1)[0] + " WHERE " + query.split("WHERE", 2)[2]
-        cursor.execute(count_query.replace("SET download_status", "WHERE download_status"))
-        count = cursor.fetchone()[0]
-        logger.info(f"[DRY RUN] Would mark {count} invalid records as skipped")
-        return count
-
     cursor.execute(query)
     count = cursor.rowcount
-    conn.commit()
+    if not dry_run:
+        conn.commit()
     logger.info(f"✓ Marked {count} invalid records as skipped")
 
     cursor.close()
@@ -181,18 +177,10 @@ def exclude_new_portal_books(conn, dry_run: bool = False) -> int:
           AND book >= 3972
     """
 
-    if dry_run:
-        cursor.execute("""
-            SELECT COUNT(*) FROM index_documents
-            WHERE download_status = 'pending' AND book >= 3972
-        """)
-        count = cursor.fetchone()[0]
-        logger.info(f"[DRY RUN] Would exclude {count} NEW portal records (books >= 3972)")
-        return count
-
     cursor.execute(query)
     count = cursor.rowcount
-    conn.commit()
+    if not dry_run:
+        conn.commit()
     logger.info(f"✓ Excluded {count} NEW portal records from Phase 1")
 
     cursor.close()
@@ -200,34 +188,19 @@ def exclude_new_portal_books(conn, dry_run: bool = False) -> int:
 
 def deduplicate_records(conn, dry_run: bool = False) -> int:
     """
-    Deduplicate records with same book/page/source.
+    Deduplicate records for the same instrument at the same book/page.
+    Different instruments can share a book/page (deed and lien books reuse
+    numbers), so those are kept.
     Keep the earliest record by file_date, then import_date.
     """
     cursor = conn.cursor()
-
-    # First, find duplicates
-    cursor.execute("""
-        SELECT book, page, source, COUNT(*) as dup_count
-        FROM index_documents
-        WHERE download_status = 'pending'
-        GROUP BY book, page, source
-        HAVING COUNT(*) > 1
-    """)
-
-    duplicates = cursor.fetchall()
-    logger.info(f"Found {len(duplicates)} sets of duplicate book/page/source combinations")
-
-    if dry_run:
-        total_to_skip = sum(dup[3] - 1 for dup in duplicates)  # dup_count - 1 per group
-        logger.info(f"[DRY RUN] Would mark {total_to_skip} duplicate records as skipped")
-        return total_to_skip
 
     # Mark duplicates (keep earliest)
     query = """
         WITH ranked_duplicates AS (
             SELECT id,
                    ROW_NUMBER() OVER (
-                       PARTITION BY book, page, source
+                       PARTITION BY source, book_volume, book, page, instrument_number
                        ORDER BY file_date NULLS LAST, import_date
                    ) as rn
             FROM index_documents
@@ -244,7 +217,8 @@ def deduplicate_records(conn, dry_run: bool = False) -> int:
 
     cursor.execute(query)
     count = cursor.rowcount
-    conn.commit()
+    if not dry_run:
+        conn.commit()
     logger.info(f"✓ Marked {count} duplicate records as skipped")
 
     cursor.close()
@@ -298,16 +272,9 @@ def assign_download_priorities(conn, dry_run: bool = False) -> Dict[int, int]:
     counts = {}
 
     for priority, query in priority_queries.items():
-        if dry_run:
-            count_query = query.replace("UPDATE index_documents SET download_priority =", "SELECT COUNT(*) FROM index_documents WHERE download_status = 'pending' AND (").replace("WHERE download_status", "AND (").replace("updated_at = CURRENT_TIMESTAMP", "1=1)")
-            cursor.execute(query.replace("UPDATE index_documents SET", "SELECT COUNT(*) FROM index_documents WHERE").split("WHERE")[1])
-            # Simplified for dry run
-            counts[priority] = 0
-            logger.info(f"[DRY RUN] Would assign priority {priority} to records")
-        else:
-            cursor.execute(query)
-            counts[priority] = cursor.rowcount
-            logger.info(f"✓ Assigned priority {priority} to {counts[priority]} records")
+        cursor.execute(query)
+        counts[priority] = cursor.rowcount
+        logger.info(f"✓ Assigned priority {priority} to {counts[priority]} records")
 
     if not dry_run:
         conn.commit()
@@ -498,7 +465,8 @@ def main():
         return 0
 
     # Add priority column if needed
-    add_priority_column_if_needed(conn)
+    if not args.dry_run:
+        add_priority_column_if_needed(conn)
 
     # Perform cleaning operations
     cleaning_results = {}
@@ -537,6 +505,7 @@ def main():
     else:
         logger.info("\n✓ CLEANING COMPLETE - Database ready for staged downloads")
 
+    conn.rollback()  # Discards the changes a dry run made to count them
     conn.close()
     return 0
 

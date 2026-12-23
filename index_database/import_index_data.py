@@ -303,6 +303,30 @@ DUPROCESS_TYPE_MAPPING = {
     "SUBORDINATION OF VEN": DocumentType.SUBORDINATION,
     "EXTENSION AGREEMENT": DocumentType.MODIFICATION_AGREEMENT,
     "AMENDMENT TO EASEMEN": DocumentType.EASEMENT,
+
+    # Found unmapped in the imported index (2026-12)
+    "POWER OF ATTORNEY-GE(W)": DocumentType.POWER_OF_ATTORNEY,
+    "POWER OF ATTORNEY-GE": DocumentType.POWER_OF_ATTORNEY,
+    "CANCEL OF ASSESSMENT": DocumentType.CANCELLATION,
+    "FINANCING STATEMENT": DocumentType.UCC,
+    "TERM OF FINANCING ST": DocumentType.UCC_TERMINATION,
+    "FEDERAL TAX LIEN RELEASE": DocumentType.TAX_RELEASE,
+    "ASSIGNMENT OF LEASES": DocumentType.ASSIGNMENT_OF_LEASES_AND_RENTS,
+    "LEASE CONTRACT": DocumentType.LEASE,
+    "RELEASE": DocumentType.RELEASE,
+    "RELEASE OF CONSTRUCT": DocumentType.RELEASE,
+    "RELEASE LIS PEN": DocumentType.RELEASE,
+    "PLAT FILED": DocumentType.PLAT,
+    "AGREEMENT-DEEDS": DocumentType.AGREEMENT,
+    "ASSUMPTION AGREEMENT": DocumentType.AGREEMENT,
+    "ASSIGNMENT": DocumentType.ASSIGNMENT,
+    "ASSIGN OIL GAS  MIN": DocumentType.ASSIGNMENT,
+    "MINERAL RIGHT  ROYA": DocumentType.MINERAL_DEED,
+    "AMENDED PROTECTIVE C": DocumentType.PROTECTIVE_COVENANT,
+    "AMENDMENT(T)": DocumentType.AMENDMENT,
+    "AMENDMENT TO LEASE": DocumentType.AMENDMENT,
+    "AFFIDAVIT \"T\"": DocumentType.AFFIDAVIT,
+    "TRANSFER ON DEATH DEED": DocumentType.TRANSFER_ON_DEATH_DEED,
 }
 
 
@@ -384,6 +408,14 @@ def safe_timestamp(value: Any) -> Optional[datetime]:
         return None
 
 
+# What makes a record unique. DuProcess gives every row its own Gin; book/page is
+# not unique because deed, deed of trust and lien books reuse each other's numbers.
+CONFLICT_TARGETS = {
+    'DuProcess': "(gin) WHERE source = 'DuProcess'",
+    'Historical': "(book, page) WHERE source = 'Historical'",
+}
+
+
 # ============================================================================
 # Database Operations
 # ============================================================================
@@ -421,6 +453,17 @@ class IndexDatabase:
         count = self.cursor.fetchone()[0]
         return count
 
+    def require_instrument_key(self):
+        """
+        Stop if the table still allows only one record per book/page. That
+        dropped every other instrument sharing the book/page on import.
+        """
+        self.cursor.execute("SELECT to_regclass('unique_duprocess_gin') IS NOT NULL")
+        if not self.cursor.fetchone()[0]:
+            raise RuntimeError(
+                "The database needs index_database/migrate_instrument_key.sql before importing "
+                "(psql -f index_database/migrate_instrument_key.sql)")
+
     def insert_batch(self, records: List[Dict[str, Any]], batch_size: int = 1000):
         """Insert records in batches"""
         if not records:
@@ -443,6 +486,12 @@ class IndexDatabase:
             'workflow_status', 'verified_status', 'doc_status', 'related_items_raw'
         ]
 
+        sources = {record['source'] for record in records}
+        if len(sources) != 1:
+            raise ValueError(f"A batch must come from one source, got {sorted(sources)}")
+        self.require_instrument_key()
+        conflict_target = CONFLICT_TARGETS[sources.pop()]
+
         # Build INSERT statement with ON CONFLICT handling
         placeholders = ', '.join(['%s'] * len(columns))
         columns_str = ', '.join(columns)
@@ -450,9 +499,10 @@ class IndexDatabase:
         insert_query = f"""
             INSERT INTO index_documents ({columns_str})
             VALUES ({placeholders})
-            ON CONFLICT (book, page, source) DO UPDATE SET
+            ON CONFLICT {conflict_target} DO UPDATE SET
                 updated_at = CURRENT_TIMESTAMP,
-                source_file = EXCLUDED.source_file
+                source_file = EXCLUDED.source_file,
+                document_type = COALESCE(EXCLUDED.document_type, index_documents.document_type)
         """
 
         # Convert records to tuples
@@ -489,8 +539,7 @@ def load_duprocess_file(file_path: Path) -> List[Dict[str, Any]]:
         df = pd.read_excel(file_path)
         logger.info(f"Loaded {len(df)} rows from {file_path.name}")
     except Exception as e:
-        logger.error(f"Failed to load {file_path.name}: {e}")
-        return []
+        raise IOError(f"Failed to load {file_path.name}: {e}") from e
 
     records = []
 
@@ -564,9 +613,12 @@ def load_duprocess_file(file_path: Path) -> List[Dict[str, Any]]:
             'related_items_raw': safe_str(row.get('Related Items (click related item below for viewing options)')),
         }
 
-        # Skip records without valid book/page
+        # Skip records without valid book/page (mostly UCC filings and plats)
         if record['book'] and record['page']:
             records.append(record)
+
+    if len(records) < len(df):
+        logger.info(f"Skipped {len(df) - len(records)} rows without a book/page in {file_path.name}")
 
     return records
 
@@ -585,8 +637,7 @@ def load_historic_deeds(file_path: Path) -> List[Dict[str, Any]]:
         df = pd.read_excel(file_path)
         logger.info(f"Loaded {len(df)} rows from {file_path.name}")
     except Exception as e:
-        logger.error(f"Failed to load {file_path.name}: {e}")
-        return []
+        raise IOError(f"Failed to load {file_path.name}: {e}") from e
 
     records = []
 
@@ -720,13 +771,21 @@ def import_all_data():
 
             # Process each file with progress bar
             total_records = 0
+            failed_files = []
             for file_path in tqdm(excel_files, desc="Processing DuProcess files"):
-                records = load_duprocess_file(file_path)
+                try:
+                    records = load_duprocess_file(file_path)
+                except IOError as e:
+                    logger.error(e)
+                    failed_files.append(file_path.name)
+                    continue
                 if records:
                     db.insert_batch(records)
                     total_records += len(records)
 
             logger.info(f"Imported {total_records:,} DuProcess records")
+            if failed_files:
+                logger.error(f"{len(failed_files)} file(s) could NOT be read: {', '.join(failed_files)}")
 
         # ====================================================================
         # 2. Import Historic Deeds

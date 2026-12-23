@@ -1,73 +1,69 @@
 import os
+import sys
 import argparse
 from pathlib import Path
-import tkinter as tk
-from tkinter import filedialog
-from typing import Optional, List, Dict, Any, Union
+from typing import Optional, List
 import datetime
 import uuid
-import pypdf
 
-# Google Cloud imports
-from google.cloud import documentai, storage
-from google.api_core.client_options import ClientOptions
+from dotenv import load_dotenv
 
-# AI API imports
-from openai import OpenAI
-from google import genai
-from google.genai import types
-import anthropic
+# Cloud and AI libraries are imported where they are used, so only the services
+# you actually use need to be installed.
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+
+def get_api_key(name: str) -> Optional[str]:
+    """Read an API key from the environment, ignoring .env.example placeholders."""
+    key = os.getenv(name, "").strip()
+    return None if not key or key.startswith(("your-", "insert-")) else key
+
 
 # --- Configuration ---
 # Google Document AI settings
-PROJECT_ID = 'deed-reader'
-LOCATION = 'us'
-PROCESSOR_ID = '2a9f06e7330cbb0a'
+PROJECT_ID = os.getenv("DOCUMENT_AI_PROJECT_ID", "deed-reader")
+LOCATION = os.getenv("DOCUMENT_AI_LOCATION", "us")
+PROCESSOR_ID = os.getenv("DOCUMENT_AI_PROCESSOR_ID", "2a9f06e7330cbb0a")
 
 # Google Cloud Storage settings for batch processing
-GCS_BUCKET_NAME = "deed-reader-bucket"
+GCS_BUCKET_NAME = os.getenv("DOCUMENT_AI_BUCKET", "deed-reader-bucket")
 GCS_UPLOAD_PREFIX = "deed-reader-pdf-uploads"
 GCS_OUTPUT_PREFIX = "deed-reader-batch-output"
 
-# API keys for services (from environment variables with fallbacks)
-OPENAI_API_KEY = 'insert-key-here'
-GEMINI_API_KEY = 'insert-key-here'
-CLAUDE_API_KEY = 'insert-key-here'
+# API keys for services
+OPENAI_API_KEY = get_api_key("OPENAI_API_KEY")
+GEMINI_API_KEY = get_api_key("GEMINI_API_KEY")
+CLAUDE_API_KEY = get_api_key("CLAUDE_API_KEY") or get_api_key("ANTHROPIC_API_KEY")
 
 # Model configurations
-OPENAI_MODEL = 'gpt-4o'
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o")
 OPENAI_MAX_TOKENS = 16384
 
-GEMINI_MODEL = 'gemini-2.5-pro-preview-03-25'
-GEMINI_MAX_TOKENS = 8192
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-pro")
+GEMINI_MAX_TOKENS = 32768
 
-CLAUDE_MODEL = "claude-3-7-sonnet-20250219"
-CLAUDE_MAX_TOKENS = 8000
+CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5-6")
+CLAUDE_MAX_TOKENS = 64000
 
-DEFAULT_TEMPERATURE = 1.0
-DEFAULT_TOP_P = 1.0
+# Estimated tokens of document text per request. The reply repeats the text, so
+# this stays well under the output limits above.
+CHUNK_TOKENS = {"openai": 8000, "gemini": 8000, "claude": 12000}
+
 DEFAULT_AI_SERVICE = None
-
-# Initialize clients (lazily for Document AI, eagerly for Gemini)
-# GEMINI_CLIENT = None # Removed old global
-CLAUDE_CLIENT = None
 DOCUMENT_AI_CLIENT = None
 
-# Initialize Gemini client if API key is available
-GEMINI_CLIENT = None
-if GEMINI_API_KEY:
-    try:
-        GEMINI_CLIENT = genai.Client(api_key=GEMINI_API_KEY)
-        print("Gemini client initialized.")
-    except Exception as e:
-        print(f"Warning: Failed to initialize Gemini client: {e}")
-else:
-    print("Warning: Gemini API key not set. Export GEMINI_API_KEY with your key.")
+
+class AIServiceError(Exception):
+    """The AI service failed or returned an incomplete answer."""
 
 
 # --- Document AI Functions ---
-def get_document_ai_client() -> documentai.DocumentProcessorServiceClient:
+def get_document_ai_client():
     """Initialize and return the Document AI client."""
+    from google.api_core.client_options import ClientOptions
+    from google.cloud import documentai
+
     global DOCUMENT_AI_CLIENT
     
     if DOCUMENT_AI_CLIENT is None:
@@ -78,6 +74,8 @@ def get_document_ai_client() -> documentai.DocumentProcessorServiceClient:
 
 def get_pdf_page_count(pdf_path: str) -> int:
     """Return the number of pages in a PDF file."""
+    import pypdf
+
     with open(pdf_path, "rb") as f:
         reader = pypdf.PdfReader(f)
         return len(reader.pages)
@@ -91,6 +89,8 @@ def generate_job_id(filename: str) -> str:
 
 def upload_to_gcs(local_file_path: str, bucket_name: str, prefix: str, job_id: str) -> str:
     """Upload a file to Google Cloud Storage."""
+    from google.cloud import storage
+
     client = storage.Client()
     bucket = client.bucket(bucket_name)
     job_prefix = f"{prefix}/{job_id}"
@@ -107,6 +107,8 @@ def batch_process_documents(
     input_mime_type: str = "application/pdf",
 ):
     """Batch-process documents using Document AI."""
+    from google.cloud import documentai
+
     client = get_document_ai_client()
     name = client.processor_path(project_id, location, processor_id)
     
@@ -139,8 +141,15 @@ def batch_process_documents(
     operation.result()  # This blocks until finished
     print("Batch processing complete.")
 
+def shard_number(name: str) -> int:
+    """Number at the end of a Document AI output file name (report-10.json -> 10)."""
+    suffix = Path(name).stem.rsplit("-", 1)[-1]
+    return int(suffix) if suffix.isdigit() else 0
+
 def get_batch_documents_from_gcs(bucket_name: str, prefix: str, job_id: str) -> list:
-    """Retrieve processed documents from GCS after batch processing."""
+    """Retrieve processed documents from GCS after batch processing, in page order."""
+    from google.cloud import documentai, storage
+
     storage_client = storage.Client()
     bucket = storage_client.bucket(bucket_name)
     job_prefix = f"{prefix}/{job_id}"
@@ -148,7 +157,8 @@ def get_batch_documents_from_gcs(bucket_name: str, prefix: str, job_id: str) -> 
     
     print(f"Looking for documents under: gs://{bucket_name}/{job_prefix}")
     
-    for blob in bucket.list_blobs(prefix=job_prefix):
+    # Shards are named ...-0.json to ...-10.json, so sort by number, not by name
+    for blob in sorted(bucket.list_blobs(prefix=job_prefix), key=lambda b: shard_number(b.name)):
         if blob.content_type == "application/json":
             content = blob.download_as_bytes()
             document = documentai.Document.from_json(
@@ -164,6 +174,8 @@ def extract_text_with_document_ai(file_path: str) -> str:
     Extract text from a PDF using Google Document AI.
     Uses synchronous processing for small files and batch processing for large ones.
     """
+    from google.cloud import documentai
+
     print(f"Analyzing PDF: {Path(file_path).name}")
     num_pages = get_pdf_page_count(file_path)
     print(f"PDF has {num_pages} page(s)")
@@ -220,16 +232,8 @@ def initialize_ai_service(choice: Optional[str] = None) -> str:
     Returns:
         The selected service name
     """
-    global DEFAULT_AI_SERVICE, GEMINI_CLIENT, CLAUDE_CLIENT
-    
-    # Check for missing API keys
-    if choice == "1" and not OPENAI_API_KEY:
-        print("Warning: OpenAI API key not set. Export OPENAI_API_KEY with your key.")
-    elif choice == "2" and not GEMINI_API_KEY:
-        print("Warning: Gemini API key not set. Export GEMINI_API_KEY with your key.")
-    elif choice == "3" and not CLAUDE_API_KEY:
-        print("Warning: Claude API key not set. Export CLAUDE_API_KEY with your key.")
-    
+    global DEFAULT_AI_SERVICE
+
     if choice is None:
         print("\nWhich AI service would you like to use for text processing?")
         print(f"[1] OpenAI ({OPENAI_MODEL})")
@@ -240,16 +244,14 @@ def initialize_ai_service(choice: Optional[str] = None) -> str:
         while True:
             choice = input("Enter your choice (1, 2, 3, or 4): ").strip()
             if choice in ["1", "2", "3", "4"]:
-                # Check for missing API keys after selection
-                if choice == "1" and not OPENAI_API_KEY:
-                    print("Warning: OpenAI API key not set. Export OPENAI_API_KEY with your key.")
-                elif choice == "2" and not GEMINI_API_KEY:
-                    print("Warning: Gemini API key not set. Export GEMINI_API_KEY with your key.")
-                elif choice == "3" and not CLAUDE_API_KEY:
-                    print("Warning: Claude API key not set. Export CLAUDE_API_KEY with your key.")
                 break
             print("Invalid choice. Please enter 1, 2, 3, or 4.")
     
+    # Fail before paying for OCR rather than after
+    missing = {"1": ("OPENAI_API_KEY", OPENAI_API_KEY), "2": ("GEMINI_API_KEY", GEMINI_API_KEY)}.get(choice)
+    if missing and not missing[1]:
+        raise ValueError(f"{missing[0]} is not set. Add it to .env or the environment.")
+
     if choice == "1":
         DEFAULT_AI_SERVICE = "openai"
         print(f"Using OpenAI {OPENAI_MODEL}")
@@ -267,138 +269,92 @@ def initialize_ai_service(choice: Optional[str] = None) -> str:
     
     return DEFAULT_AI_SERVICE
 
-def gpt_completion(prompt: str, system_prompt: Optional[str] = None, temperature: float = DEFAULT_TEMPERATURE) -> str:
+def gpt_completion(prompt: str, system_prompt: str) -> str:
     """Get completion from OpenAI."""
-    if not OPENAI_API_KEY:
-        raise ValueError("OpenAI API Key not configured. Set OPENAI_API_KEY environment variable.")
-    
-    try:
-        client = OpenAI(api_key=OPENAI_API_KEY)
-        
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
-        
-        response = client.chat.completions.create(
-            model=OPENAI_MODEL,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=OPENAI_MAX_TOKENS,
-            top_p=DEFAULT_TOP_P
-        )
-        
-        return response.choices[0].message.content
-    
-    except Exception as e:
-        print(f"Error calling OpenAI API: {e}")
-        return f"Error processing with OpenAI: {e}"
+    from openai import OpenAI
 
-def gemini_completion(prompt: str, system_prompt: Optional[str] = None, temperature: float = DEFAULT_TEMPERATURE) -> str:
+    response = OpenAI(api_key=OPENAI_API_KEY).chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ],
+        max_completion_tokens=OPENAI_MAX_TOKENS,
+    )
+    choice = response.choices[0]
+    if choice.finish_reason != "stop":
+        raise AIServiceError(f"OpenAI stopped early: {choice.finish_reason}")
+    return choice.message.content
+
+def gemini_completion(prompt: str, system_prompt: str) -> str:
     """Get completion from Google Gemini."""
-    if not GEMINI_API_KEY:
-        raise ValueError("Gemini API Key not configured. Set GEMINI_API_KEY environment variable.")
-    if GEMINI_CLIENT is None:
-        raise RuntimeError("Gemini client failed to initialize. Check API key and installation.")
+    from google import genai
+    from google.genai import types
 
-    try:
-        # Configure generation settings using types.GenerateContentConfig
-        # Pass system_instruction here
-        cfg = types.GenerateContentConfig(
-            temperature=temperature,
-            top_p=DEFAULT_TOP_P,
+    response = genai.Client(api_key=GEMINI_API_KEY).models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
             max_output_tokens=GEMINI_MAX_TOKENS,
-            system_instruction=system_prompt or None # Pass None if system_prompt is empty or None
-        )
+            system_instruction=system_prompt,
+        ),
+    )
+    if not response.candidates:
+        raise AIServiceError("Gemini returned no answer (it may have been blocked)")
+    reason = response.candidates[0].finish_reason
+    if reason != types.FinishReason.STOP:
+        raise AIServiceError(f"Gemini stopped early: {reason}")
+    return response.text
 
-        # Generate content using the client's model method
-        # Corrected: Use client.models.generate_content and the 'config' parameter
-        response = GEMINI_CLIENT.models.generate_content(
-            model=GEMINI_MODEL, # Pass model name string directly
-            contents=prompt,    # User prompt goes into contents
-            config=cfg          # Pass the configuration object using the 'config' parameter
-        )
-
-        # Optional: Check for blocked content or empty response
-        # You might want to add more specific checks based on the response structure
-        if hasattr(response, 'prompt_feedback') and response.prompt_feedback and response.prompt_feedback.block_reason:
-             raise ValueError(f"Content generation blocked. Reason: {response.prompt_feedback.block_reason}")
-        if not response.candidates:
-             # This might happen due to safety filters or other issues
-             raise ValueError("No content generated by the model (candidates list is empty).")
-
-
-        # Access text from the response
-        return response.text
-
-    except Exception as e:
-        print(f"Error calling Gemini API: {e}")
-        # Attempt to extract more detail from potential API errors
-        error_details = getattr(e, 'message', str(e)) # Try 'message' attribute common in google-api-core errors
-        return f"Error processing with Gemini: {error_details}"
-
-def claude_completion(prompt: str, system_prompt: Optional[str] = None, temperature: float = DEFAULT_TEMPERATURE) -> str:
+def claude_completion(prompt: str, system_prompt: str) -> str:
     """Get completion from Anthropic Claude."""
-    global CLAUDE_CLIENT
-    
-    if not CLAUDE_API_KEY:
-        raise ValueError("Claude API Key not configured. Set CLAUDE_API_KEY environment variable.")
-    
-    try:
-        # Initialize Claude client if needed
-        if CLAUDE_CLIENT is None:
-            CLAUDE_CLIENT = anthropic.Anthropic(api_key=CLAUDE_API_KEY)
-        
-        # Create message
-        response = CLAUDE_CLIENT.messages.create(
-            model=CLAUDE_MODEL,
-            max_tokens=CLAUDE_MAX_TOKENS,
-            temperature=temperature,
-            system=system_prompt or "You are a helpful assistant.",
-            messages=[
-                {"role": "user", "content": prompt}
-            ]
-        )
-        
-        # Extract text from Claude response
-        text_parts = []
-        for block in response.content:
-            if block.type == "text":
-                text_parts.append(block.text)
-        
-        return "".join(text_parts)
-    
-    except Exception as e:
-        print(f"Error calling Claude API: {e}")
-        return f"Error processing with Claude: {e}"
+    import anthropic
 
-def ai_completion(prompt: str, system_prompt: Optional[str] = None, temperature: float = DEFAULT_TEMPERATURE) -> str:
+    # Without a key the client looks for other Anthropic credentials itself
+    client = anthropic.Anthropic(api_key=CLAUDE_API_KEY) if CLAUDE_API_KEY else anthropic.Anthropic()
+    with client.messages.stream(
+        model=CLAUDE_MODEL,
+        max_tokens=CLAUDE_MAX_TOKENS,
+        system=system_prompt,
+        messages=[{"role": "user", "content": prompt}],
+    ) as stream:
+        response = stream.get_final_message()
+
+    if response.stop_reason != "end_turn":
+        raise AIServiceError(f"Claude stopped early: {response.stop_reason}")
+    return "".join(block.text for block in response.content if block.type == "text")
+
+def ai_completion(prompt: str, system_prompt: str) -> str:
     """
     Get completion from the selected AI service.
+
+    Raises:
+        AIServiceError: If the service failed or its answer is incomplete. Errors
+            are never returned as text, so they can't end up in a saved document.
     """
-    global DEFAULT_AI_SERVICE
-    
-    if DEFAULT_AI_SERVICE is None or DEFAULT_AI_SERVICE == "none":
-        return prompt
-    
-    if DEFAULT_AI_SERVICE == "openai":
-        return gpt_completion(prompt, system_prompt, temperature)
-    elif DEFAULT_AI_SERVICE == "gemini":
-        return gemini_completion(prompt, system_prompt, temperature)
-    elif DEFAULT_AI_SERVICE == "claude":
-        return claude_completion(prompt, system_prompt, temperature)
-    else:
+    services = {"openai": gpt_completion, "gemini": gemini_completion, "claude": claude_completion}
+    if DEFAULT_AI_SERVICE not in services:
         raise ValueError(f"Unknown AI service: {DEFAULT_AI_SERVICE}")
 
-def chunk_text(text: str, chunk_size: int = 6000, overlap: int = 200) -> List[str]:
+    try:
+        text = services[DEFAULT_AI_SERVICE](prompt, system_prompt)
+    except AIServiceError:
+        raise
+    except Exception as e:
+        raise AIServiceError(f"{DEFAULT_AI_SERVICE} request failed: {e}") from e
+
+    if not text or not text.strip():
+        raise AIServiceError(f"{DEFAULT_AI_SERVICE} returned no text")
+    return text
+
+def chunk_text(text: str, chunk_size: int = 6000) -> List[str]:
     """
-    Split text into chunks with given size and overlap.
-    Attempts to break at paragraph or sentence boundaries.
+    Split text into chunks of about chunk_size tokens, at paragraph or sentence
+    boundaries where possible. Joining the chunks gives back the original text.
     """
     # For token estimation, we use characters with an average ratio
     # This is approximate: 1 token ≈ 4 characters for English text
     char_size = chunk_size * 4
-    overlap_chars = overlap * 4
     
     # Simple chunking by characters with boundary detection
     chunks = []
@@ -426,7 +382,7 @@ def chunk_text(text: str, chunk_size: int = 6000, overlap: int = 200) -> List[st
                     end = best_break + 1
         
         chunks.append(text[start:end])
-        start = end - overlap_chars if end < len(text) else end
+        start = end
     
     return chunks
 
@@ -435,72 +391,45 @@ def process_with_ai(document_text: str) -> str:
     Process document text with AI to correct OCR errors.
     Handles both short and long documents by chunking if needed.
     """
-    if DEFAULT_AI_SERVICE == "none":
+    if DEFAULT_AI_SERVICE in (None, "none"):
         return document_text
 
-    # Get approximate token limits for the selected AI model
-    # Use character count as a proxy, adjust multiplier as needed
-    # These are rough estimates and depend heavily on the content.
-    # Consider using a dedicated tokenizer library for more accuracy if needed.
-    chars_per_token_estimate = 4
-    max_chars_approx = {
-        "openai": (OPENAI_MAX_TOKENS - 1000) * chars_per_token_estimate, # Leave buffer for prompt/overhead
-        "gemini": (GEMINI_MAX_TOKENS - 1000) * chars_per_token_estimate,
-        "claude": (CLAUDE_MAX_TOKENS - 1000) * chars_per_token_estimate
-    }.get(DEFAULT_AI_SERVICE, 24000) # Default fallback chars
+    chunks = chunk_text(document_text, chunk_size=CHUNK_TOKENS[DEFAULT_AI_SERVICE])
+    corrected = []
+    for i, chunk in enumerate(chunks, 1):
+        print(f"Correcting part {i} of {len(chunks)}...")
+        body = chunk.strip()
+        if not body:
+            corrected.append(chunk)
+            continue
+        # Models trim surrounding whitespace, so put back what separated the parts
+        start = chunk.index(body)
+        corrected.append(chunk[:start] + correct_ocr_with_ai(body).strip() + chunk[start + len(body):])
 
-    # Estimate if we need chunking
-    if len(document_text) <= max_chars_approx:
-        # Process in one go for short documents
-        print("Processing document in a single chunk...")
-        return correct_ocr_with_ai(document_text)
-
-    # Chunk the document for processing
-    print("Document is large. Processing in chunks...")
-    # Use model's token limit for chunking basis if available
-    chunk_token_limit = {
-         "openai": OPENAI_MAX_TOKENS - 1000, # Leave buffer for prompt/overhead
-         "gemini": GEMINI_MAX_TOKENS - 1000,
-         "claude": CLAUDE_MAX_TOKENS - 1000
-    }.get(DEFAULT_AI_SERVICE, 6000) # Fallback chunk size in tokens
-
-    chunks = chunk_text(document_text, chunk_size=chunk_token_limit) # chunk_size here is in estimated tokens
-    print(f"Document split into {len(chunks)} chunks")
-
-    # Process each chunk
-    processed_chunks = []
-    for i, chunk in enumerate(chunks):
-        print(f"Processing chunk {i+1}/{len(chunks)}...")
-        processed_chunk = correct_ocr_with_ai(chunk)
-        processed_chunks.append(processed_chunk)
-
-    # Return combined processed text
-    # Consider smarter joining if overlap was used effectively
-    return "\n\n".join(processed_chunks) # Join chunks with double newline
+    return "".join(corrected)
 
 def correct_ocr_with_ai(text: str) -> str:
     """
     Process extracted text with AI to correct OCR errors.
     """
-    prompt = (
-        "The following text was extracted from a document using OCR (Google Document AI). "
-        "Please correct obvious OCR errors while preserving the exact original wording, "
-        "formatting, and layout. Do not summarize, interpret, or modify the content beyond "
-        "fixing clear OCR mistakes.\n\n"
-        f"Document Text: {text}"
-    )
-    
     system_prompt = (
-        "You are an expert at correcting OCR errors. Your task is to fix only obvious OCR mistakes "
-        "while preserving the original document's wording, formatting, and layout exactly. "
-        "Do not summarize, interpret, or modify the content in any way beyond fixing clear OCR errors."
+        "You correct OCR errors in recorded Mississippi land documents (deeds, deeds of trust, "
+        "liens). The text will be used for title work, so an unnoticed wrong value is worse than "
+        "a visible OCR error. Fix characters the OCR clearly misread. Keep the original wording, "
+        "spelling of names, punctuation and layout, including mistakes made by the drafter. Where "
+        "a name, date, amount, book/page number, or any part of a legal description is unclear, "
+        "leave the OCR text as it is instead of guessing. Reply with the corrected text only."
     )
-    
-    return ai_completion(prompt, system_prompt, temperature=DEFAULT_TEMPERATURE)
+    prompt = f"<document>\n{text}\n</document>"
+
+    return ai_completion(prompt, system_prompt)
 
 # --- File Selection ---
 def select_file() -> Optional[str]:
     """Open a file dialog to select a PDF document."""
+    import tkinter as tk
+    from tkinter import filedialog
+
     root = tk.Tk()
     root.withdraw()  # Hide the main window
     
@@ -534,17 +463,14 @@ def main():
     if not file_path:
         file_path = select_file()
         if not file_path:
-            return  # Exit if no file selected
+            return 1  # Exit if no file selected
 
     # Initialize AI service
     try:
         initialize_ai_service(args.model)
     except ValueError as e:
         print(f"Error initializing AI service: {e}")
-        return
-    except Exception as e: # Catch broader exceptions during init
-        print(f"Unexpected error during AI service initialization: {e}")
-        return
+        return 1
 
     # Process the PDF
     try:
@@ -554,7 +480,13 @@ def main():
 
         # Process with AI if selected
         print("Processing extracted text (using AI if selected)...")
-        processed_text = process_with_ai(document_text)
+        correction_error = None
+        try:
+            processed_text = process_with_ai(document_text)
+        except AIServiceError as e:
+            # Keep the OCR text, which has already been paid for
+            correction_error = e
+            processed_text = document_text
 
         # Determine output path
         if args.output:
@@ -569,11 +501,14 @@ def main():
             f.write(processed_text)
 
         print(f"Text saved to: {output_path}")
+        if correction_error:
+            print(f"WARNING: AI correction failed, so this is the uncorrected OCR text: {correction_error}")
 
         # Print preview
         preview_length = min(500, len(processed_text))
         print("\nResult preview:")
         print(processed_text[:preview_length] + ("..." if len(processed_text) > preview_length else ""))
+        return 1 if correction_error else 0
 
     except Exception as e:
         print(f"\n--- Error processing document ---")
@@ -581,7 +516,7 @@ def main():
         traceback.print_exc() # Print full traceback for debugging
         print(f"Error details: {e}")
         print("-------------------------------")
-        return
+        return 1
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

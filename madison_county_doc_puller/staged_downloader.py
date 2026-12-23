@@ -34,6 +34,12 @@ from tqdm import tqdm
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import psycopg2
+from dotenv import load_dotenv
+
+# Load settings before they are read below. Variables already set win.
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_DIR / 'index_database' / '.db_credentials')
+load_dotenv(PROJECT_DIR / '.env')
 
 # Import existing components
 from madison_county_doc_puller.simple_doc_downloader import MadisonCountyDownloader
@@ -43,6 +49,7 @@ from madison_county_doc_puller.download_queue_manager import (
     STAGE_CONFIGS
 )
 from madison_county_doc_puller.pdf_optimizer import PDFOptimizer
+from madison_county_doc_puller.document_storage import record_series, storage_path, store_document
 from madison_county_doc_puller.gcs_manager import GCSManager
 
 # ============================================================================
@@ -349,15 +356,6 @@ class StagedDownloadManager:
             # Setup downloader if needed
             self.setup_downloader(portal)
 
-            if self.dry_run:
-                logger.info(f"[DRY RUN] Would download: Instrument {instrument_number}, Book {book}, Page {page} ({portal})")
-                time.sleep(0.1)  # Simulate delay
-                return (f"/fake/path/{book}-{page}.pdf", {
-                    'actual_book': book,
-                    'actual_page': page,
-                    'book_page_mismatch': False
-                })
-
             # Download by instrument number (if available) with validation
             if instrument_number:
                 result = self.downloader.download_by_instrument(
@@ -368,7 +366,8 @@ class StagedDownloadManager:
             else:
                 # Fallback to book/page for documents without instrument numbers
                 logger.warning(f"No instrument number for Book {book}, Page {page}, using book/page method")
-                result = self.downloader.download_by_book_page(book=book, page=page)
+                result = self.downloader.download_by_book_page(
+                    book=book, page=page, series=record_series(doc))
 
             if not result.success:
                 raise Exception(result.error or "Download failed")
@@ -391,21 +390,20 @@ class StagedDownloadManager:
             logger.error(f"Download failed for Instrument {instrument_number} (Book {book}, Page {page}): {e}")
             raise
 
-    def upload_to_gcs(self, local_path: str, doc: Dict) -> Tuple[str, int, int]:
+    def upload_to_gcs(self, local_path: str, doc: Dict, actual_book: Optional[int] = None,
+                      actual_page: Optional[int] = None) -> Tuple[str, int, int]:
         """
         Optimize and upload document to Google Cloud Storage.
 
         Args:
             local_path: Local file path
             doc: Document record
+            actual_book: Book number the county site returned
+            actual_page: Page number the county site returned
 
         Returns:
             Tuple of (gcs_url, original_size, optimized_size)
         """
-        if self.dry_run:
-            mock_gcs = f"gs://madison-county-title-plant/optimized-documents/deed/{doc['book']:04d}-{doc['page']:04d}.pdf"
-            return (mock_gcs, 30000, 15000)  # Mock sizes
-
         local_file = Path(local_path)
 
         # Get original size
@@ -420,41 +418,10 @@ class StagedDownloadManager:
             except Exception as e:
                 logger.warning(f"PDF optimization failed, uploading original: {e}")
 
-        # Determine GCS path based on document type and book number
-        # Handle None/empty document_type (87.5% of historical documents have NULL document_type)
-        doc_type = (doc.get('document_type') or 'unknown').lower().replace('_', '-')
-        book = doc['book']
-        page = doc['page']
-        instrument_number = doc.get('instrument_number') or 0
-
-        # Organize by book ranges for better structure
-        if book < 238:
-            folder_prefix = 'historical'
-        elif book < 1000:
-            folder_prefix = 'mid-early'
-        else:
-            folder_prefix = 'mid-recent'
-
-        gcs_path = f"documents/{folder_prefix}/{doc_type}/{book:04d}-{page:04d}.pdf"
-
-        # Metadata for GCS
-        metadata = {
-            'book': str(book),
-            'page': str(page),
-            'instrument_number': str(instrument_number),
-            'document_type': doc_type,
-            'instrument_type': doc.get('instrument_type_parsed') or '',
-            'original_size': str(original_size),
-            'optimized_size': str(optimized_size)
-        }
-
         # Upload to GCS
         try:
-            gcs_url, checksum = self.gcs_manager.upload_file(
-                local_path=local_file,
-                gcs_path=gcs_path,
-                metadata=metadata
-            )
+            gcs_url = store_document(self.gcs_manager, local_file, doc, actual_book, actual_page,
+                                     original_size, optimized_size)
             logger.info(f"Uploaded to GCS: {gcs_url}")
             return (gcs_url, original_size, optimized_size)
 
@@ -472,6 +439,13 @@ class StagedDownloadManager:
         doc_id = doc['id']
         portal = determine_portal(doc['book'])
 
+        if self.dry_run:
+            # Must not touch the database, or real records would look downloaded
+            logger.info(f"[DRY RUN] Would download: Instrument {doc.get('instrument_number')}, "
+                        f"Book {doc['book']}, Page {doc['page']} ({portal}) to {storage_path(doc)}")
+            self.stats.record_skip("dry run")
+            return
+
         try:
             # Mark as in progress
             self.queue.mark_in_progress(doc_id)
@@ -483,7 +457,8 @@ class StagedDownloadManager:
                 raise Exception("Download returned None")
 
             # Optimize and upload to GCS
-            gcs_url, original_size, optimized_size = self.upload_to_gcs(local_path, doc)
+            gcs_url, original_size, optimized_size = self.upload_to_gcs(
+                local_path, doc, validation_data.get('actual_book'), validation_data.get('actual_page'))
 
             # Mark as completed with validation data
             self.queue.mark_completed(
@@ -503,7 +478,7 @@ class StagedDownloadManager:
             )
 
             # Cleanup local file after successful upload
-            if not self.dry_run and Path(local_path).exists():
+            if Path(local_path).exists():
                 Path(local_path).unlink()
                 logger.debug(f"Cleaned up local file: {local_path}")
 
@@ -537,13 +512,14 @@ class StagedDownloadManager:
                 logger.info("Resumed from checkpoint")
 
         # Reset any stale in_progress records
-        reset_count = self.queue.reset_in_progress_records()
-        if reset_count > 0:
-            logger.info(f"Reset {reset_count} stale records")
+        if not self.dry_run:
+            reset_count = self.queue.reset_in_progress_records()
+            if reset_count > 0:
+                logger.info(f"Reset {reset_count} stale records")
 
         # Get initial statistics
         queue_stats = self.queue.get_queue_statistics()
-        pending_count = queue_stats['by_status'].get('pending', 0)
+        pending_count = queue_stats['ready']
 
         print(f"Pending documents: {pending_count:,}\n")
 
@@ -578,7 +554,7 @@ class StagedDownloadManager:
                     pbar.update(1)
 
                     # Checkpoint periodically
-                    if document_count % checkpoint_interval == 0:
+                    if not self.dry_run and document_count % checkpoint_interval == 0:
                         checkpoint = self.queue.save_checkpoint()
                         self.checkpoint_manager.save_checkpoint(
                             checkpoint,
@@ -589,15 +565,10 @@ class StagedDownloadManager:
                     if not self.dry_run:
                         time.sleep(2)
 
-                # Check stage limit
-                if STAGE_CONFIGS[self.stage]['limit']:
-                    if document_count >= STAGE_CONFIGS[self.stage]['limit']:
-                        logger.info(f"Stage limit reached: {document_count}")
-                        break
-
         # Final checkpoint
-        checkpoint = self.queue.save_checkpoint()
-        self.checkpoint_manager.save_checkpoint(checkpoint, self.stats.to_dict())
+        if not self.dry_run:
+            checkpoint = self.queue.save_checkpoint()
+            self.checkpoint_manager.save_checkpoint(checkpoint, self.stats.to_dict())
 
         # Print final statistics
         self.stats.print_summary()
